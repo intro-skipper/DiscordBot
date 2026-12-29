@@ -240,6 +240,44 @@ Recommendations:
 - **Chapter Segments Provider** is usually unnecessary - Intro Skipper already reads named chapters itself
 - **SkipMe.db** is a separate plugin from the Intro Skipper team that fetches crowd-sourced timestamps
 
+## What is the SkipMe.db plugin?
+
+SkipMe.db is a separate Jellyfin plugin from the Intro Skipper team. Instead of analyzing your files, it downloads crowd-sourced **intro, recap, credits and preview** timestamps for movies and TV episodes, caches them locally and provides them to Jellyfin as Media Segments. It works without Intro Skipper; only sharing your own timestamps needs it.
+
+Source code and issues: `https://github.com/intro-skipper/skipme.db-plugin`
+
+## How do I install and set up SkipMe.db?
+
+1. Add the same repository URL as for Intro Skipper: `https://intro-skipper.org/manifest.json`
+2. Install "SkipMe.db" from the catalog and restart Jellyfin
+3. Go to Dashboard > Libraries, open the library's menu (`...`) > Manage library, and enable **SkipMe.db** under **Media segment providers**
+4. Go to Dashboard > Scheduled Tasks and run **"Sync SkipMe.db Segment Database"** (it also runs daily at 01:00 by default)
+
+New features land in the Jellyfin 12 version (0.2.x). Jellyfin 10.11 gets the older 0.1.x versions.
+
+## Why does SkipMe.db not provide segments for my show or movie?
+
+- The timestamps are crowd-sourced, so there may be none for that title yet. Items without timestamps are checked again on later syncs
+- Run "Sync SkipMe.db Segment Database". It only runs once every 8 hours; if you start it again sooner, it finishes immediately without syncing
+- Make sure **SkipMe.db** is enabled under the library's **Media segment providers**. Libraries where it is disabled are not listed in the plugin's **Sync** tab
+- Check in Dashboard > Plugins > SkipMe.db > **Sync** that the library, series, season or movie is enabled. Season 0 (Specials) is disabled by default
+- Make sure the item has correct metadata IDs (TMDB, TVDB, IMDb or AniList)
+- Your file's duration must match: series timestamps are only used if the duration is within 5 seconds, so a different cut or release may get none
+
+## How do I share my Intro Skipper timestamps with SkipMe.db?
+
+Open Dashboard > Plugins > SkipMe.db > **Share**, enable the movies, series or seasons you want to submit, and click **Share Enabled Items**. Intro Skipper must be installed and must have analyzed those items.
+
+Sharing is opt-in: everything starts disabled each time you open the page, and only what you enable is submitted. Timestamps you already shared are skipped, and items without a usable metadata ID or duration cannot be shared.
+
+## What does "Use Intro Skipper for segment analysis" in SkipMe.db do?
+
+This option on SkipMe.db's settings page (Jellyfin 12; newer versions may call it "Use SkipMe.db as Intro Skipper's authoritative source") is **off by default**. When active, SkipMe.db passes its timestamps to Intro Skipper instead of being a separate segment provider. Intro Skipper then prefers them over its own detection and publishes the result, which avoids duplicate segments from the two plugins.
+
+- It needs an Intro Skipper version that supports the integration. Intro Skipper **12.0.8.0 and older do not support it**; with those, SkipMe.db simply keeps working as a separate provider
+- Save the settings and restart Jellyfin after changing it
+- While it is active, SkipMe.db no longer appears under **Media segment providers**; enable **Intro Skipper** there instead
+
 ## Why can't I find the "Sync SkipMe.db Segment Database" task?
 
 That task belongs to the separate **SkipMe.db** plugin (`https://github.com/intro-skipper/skipme.db-plugin`), not to Intro Skipper. If you read about it in a README, it was the SkipMe.db plugin's README or a development branch. Install "SkipMe.db" from the same catalog to get that task.
