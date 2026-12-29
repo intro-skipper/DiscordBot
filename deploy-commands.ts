@@ -1,4 +1,5 @@
-import { PermissionFlagsBits, REST, Routes, SlashCommandBuilder } from "discord.js";
+import { InteractionContextType, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } from "discord.js";
+import { MAX_QUESTION_LENGTH } from "./limits";
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID;
@@ -18,7 +19,11 @@ const commands = [
     .setName("ask")
     .setDescription("Ask a question about Intro Skipper for Jellyfin")
     .addStringOption((option) =>
-      option.setName("question").setDescription("Your question").setRequired(true)
+      option
+        .setName("question")
+        .setDescription("Your question")
+        .setRequired(true)
+        .setMaxLength(MAX_QUESTION_LENGTH)
     ),
   new SlashCommandBuilder()
     .setName("versions")
@@ -30,6 +35,8 @@ const commands = [
     .setName("model")
     .setDescription("View or change the current LLM model")
     .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers)
+    // Member permissions don't apply in DMs, where anyone could use the command
+    .setContexts(InteractionContextType.Guild)
     .addStringOption((option) =>
       option
         .setName("set")

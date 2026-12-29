@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync } from "fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import { join } from "path";
 
 const KILO_API_KEY = process.env.KILO_API_KEY;
@@ -7,11 +7,12 @@ const KILO_API_URL = "https://api.kilo.ai/api/openrouter/chat/completions";
 const KILO_MODELS_URL = "https://api.kilo.ai/api/openrouter/models";
 
 // Path to persist the current model (use /data for Docker containers with volume mount)
-const DATA_DIR = process.env.DATA_DIR ?? "/data";
+// `||` rather than `??`: an env file with DATA_DIR="" must still get the default
+const DATA_DIR = process.env.DATA_DIR || "/data";
 const MODEL_CONFIG_PATH = join(DATA_DIR, "model-config.json");
 
 // Default model from environment or fallback
-const DEFAULT_MODEL = process.env.KILO_MODEL ?? "kilo-auto/free";
+const DEFAULT_MODEL = process.env.KILO_MODEL || "kilo-auto/free";
 
 // Load persisted model or use default
 function loadPersistedModel(): string {
@@ -30,12 +31,15 @@ function loadPersistedModel(): string {
   return DEFAULT_MODEL;
 }
 
-// Save model to persistent storage
-function persistModel(model: string): void {
+// Save model to persistent storage. Returns false if it could not be written.
+function persistModel(model: string): boolean {
   try {
+    mkdirSync(DATA_DIR, { recursive: true });
     writeFileSync(MODEL_CONFIG_PATH, JSON.stringify({ currentModel: model }, null, 2));
+    return true;
   } catch (error) {
     console.error("Failed to persist model:", error);
+    return false;
   }
 }
 
@@ -47,13 +51,17 @@ const CHEAP_FALLBACK_MODELS = [
   "google/gemini-3-flash-preview",
 ];
 
+// Give up on a request after this long, so a stalled connection can't hang an answer
+const COMPLETION_TIMEOUT_MS = 45_000;
+const MODELS_TIMEOUT_MS = 10_000;
+
 // Stable identifier for this bot instance — used for prompt cache affinity.
 // All conversations share the same FAQ/system prompt, so a single task ID
 // lets the provider cache that prefix and reuse it across requests.
 const BOT_TASK_ID = "intro-skipper-support-bot";
 
 import { X_KILOCODE_ORGANIZATIONID, X_KILOCODE_PROJECTID, X_KILOCODE_TASKID, X_TITLE } from "./headers";
-import { getSupportedVersions, formatSupportedVersions, JELLYFIN_VERSIONS } from "./versions";
+import { getSupportedVersions, formatSupportedVersions, formatRecommendedVersion } from "./versions";
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -69,9 +77,9 @@ interface KiloUsage {
 }
 
 interface KiloResponse {
-  choices: {
-    message: {
-      content: string;
+  choices?: {
+    message?: {
+      content?: string | null;
     };
   }[];
   model?: string;
@@ -95,6 +103,14 @@ const conversationHistory = new Map<string, ChatMessage[]>();
 const HISTORY_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_HISTORY_MESSAGES = 10;
 
+// Keep only recent messages. Some models require the first message to come from
+// the user, so drop a reply whose question was cut off.
+export function trimHistory(history: ChatMessage[]): ChatMessage[] {
+  const recent = history.slice(-MAX_HISTORY_MESSAGES);
+  const firstUser = recent.findIndex((message) => message.role === "user");
+  return firstUser === -1 ? [] : recent.slice(firstUser);
+}
+
 // Track when conversations were last active
 const conversationTimestamps = new Map<string, number>();
 
@@ -112,11 +128,12 @@ function cleanupOldConversations() {
 // Run cleanup every 10 minutes
 setInterval(cleanupOldConversations, 10 * 60 * 1000);
 
-async function makeRequest(
+// Ask one model. Throws if the request fails, times out or yields no answer text.
+async function requestAnswer(
   model: string,
   systemPrompt: string,
   history: ChatMessage[]
-): Promise<Response> {
+): Promise<{ answer: string; data: KiloResponse }> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${KILO_API_KEY}`,
     "Content-Type": "application/json",
@@ -133,8 +150,9 @@ async function makeRequest(
     headers[X_KILOCODE_ORGANIZATIONID] = ORGID;
   }
 
-  return fetch(KILO_API_URL, {
+  const response = await fetch(KILO_API_URL, {
     method: "POST",
+    signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
     headers,
     body: JSON.stringify({
       model,
@@ -146,6 +164,18 @@ async function makeRequest(
       max_tokens: 800, // Adjust based on desired summary length
     }),
   });
+
+  if (!response.ok) {
+    throw new Error(`Kilo API error: ${response.status} - ${await response.text()}`);
+  }
+
+  const data = (await response.json()) as KiloResponse;
+  const answer = data.choices?.[0]?.message?.content;
+  if (!answer?.trim()) {
+    throw new Error("Kilo API returned no answer text");
+  }
+
+  return { answer, data };
 }
 
 function formatCost(cost: number): string {
@@ -182,7 +212,7 @@ RULES:
 9. You can reference previous messages in the conversation to provide context-aware follow-up answers
 10. NEVER suggest users try accessing the manifest URL (https://intro-skipper.org/manifest.json) directly in a browser - it will not work because the server requires a Jellyfin server user agent. Only Jellyfin servers can fetch the manifest.
 11. When sharing URLs, write them as plain URLs (e.g., https://github.com/...) - do NOT use markdown link syntax like [text](url) as it will break in Discord.
-12. Whenever an answer involves updating or upgrading Jellyfin (an unsupported or old Jellyfin version, a missing plugin in the catalog, NotSupported status, version questions), recommend upgrading to the newest Jellyfin ${JELLYFIN_VERSIONS[0]} release with the matching Intro Skipper plugin. When recommending a move to a new major Jellyfin version, remind users to back up their Jellyfin config first and check that their other plugins support it. Mention staying on an older line only as a fallback.
+12. Whenever an answer involves updating or upgrading Jellyfin (an unsupported or old Jellyfin version, a missing plugin in the catalog, NotSupported status, version questions), recommend upgrading to ${formatRecommendedVersion(versions)} with the matching Intro Skipper plugin. When recommending a move to a new major Jellyfin version, remind users to back up their Jellyfin config first and check that their other plugins support it. Mention staying on an older line only as a fallback.
 
 SUPPORTED VERSIONS (LIVE DATA):
 ${versionInfo}
@@ -201,36 +231,24 @@ ${faqContent}`;
   history.push({ role: "user", content: userQuestion });
 
   // Keep only recent messages to avoid token limits
-  const recentHistory = history.slice(-MAX_HISTORY_MESSAGES);
+  const recentHistory = trimHistory(history);
 
-  // Try the configured primary model
-  let response = await makeRequest(currentModel, systemPrompt, recentHistory);
-
-  // If primary model fails, try fallback models
-  if (!response.ok) {
-    for (const fallbackModel of CHEAP_FALLBACK_MODELS) {
-      console.warn(
-        `Model ${currentModel} failed (${response.status}), trying fallback: ${fallbackModel}`
-      );
-      response = await makeRequest(fallbackModel, systemPrompt, recentHistory);
-
-      if (response.ok) {
-        console.log(`Success with fallback model: ${fallbackModel}`);
-        break;
-      }
-
-      console.warn(`Fallback model ${fallbackModel} failed (${response.status})`);
+  // Try the configured primary model, then the fallbacks
+  const models = [...new Set([currentModel, ...CHEAP_FALLBACK_MODELS])];
+  let success: Awaited<ReturnType<typeof requestAnswer>> | undefined;
+  let lastError: unknown;
+  for (const model of models) {
+    try {
+      success = await requestAnswer(model, systemPrompt, recentHistory);
+      break;
+    } catch (error) {
+      console.warn(`Model ${model} failed:`, error);
+      lastError = error;
     }
   }
+  if (!success) throw lastError;
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`Kilo API error: ${response.status} - ${error}`);
-  }
-
-  const data = (await response.json()) as KiloResponse;
-  const answer =
-    data.choices[0]?.message?.content ?? "Sorry, I couldn't generate a response.";
+  const { answer, data } = success;
 
   // Extract usage/cost info
   const usage = data.usage;
@@ -249,7 +267,7 @@ ${faqContent}`;
   // Save assistant response to history
   if (conversationId) {
     history.push({ role: "assistant", content: answer });
-    conversationHistory.set(conversationId, history.slice(-MAX_HISTORY_MESSAGES));
+    conversationHistory.set(conversationId, trimHistory(history));
   }
 
   return result;
@@ -296,7 +314,9 @@ interface KiloModelsResponse {
 // Fetch available models from Kilo Code API (text-only models)
 export async function getAvailableModels(): Promise<ModelInfo[]> {
 
-  const response = await fetch(KILO_MODELS_URL);
+  const response = await fetch(KILO_MODELS_URL, {
+    signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
+  });
 
   if (!response.ok) {
     const error = await response.text();
@@ -333,9 +353,10 @@ export function getCurrentModel(): string {
   return currentModel;
 }
 
-// Set the current model (persists across restarts)
-export function setCurrentModel(model: string): void {
+// Set the current model. Returns whether it was saved and so survives a restart.
+export function setCurrentModel(model: string): boolean {
   currentModel = model;
-  persistModel(model);
+  const persisted = persistModel(model);
   console.log(`🤖 Model changed to: ${model}`);
+  return persisted;
 }

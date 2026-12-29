@@ -19,38 +19,58 @@ interface SupportedVersion {
   lastUpdated: string;
 }
 
-// Cache the versions for 1 hour
+// Cache the versions for 1 hour, or briefly if a manifest could not be fetched
 let cachedVersions: SupportedVersion[] | null = null;
-let lastFetch = 0;
+let cacheExpiry = 0;
 const CACHE_TTL = 60 * 60 * 1000; // 1 hour
+const RETRY_TTL = 60 * 1000; // 1 minute
+const MANIFEST_TIMEOUT_MS = 5_000;
+
+// Last successfully fetched entry per line, used while its manifest is unavailable
+const lastGoodVersions = new Map<string, SupportedVersion>();
 
 async function fetchManifest(
-  jellyfinMajor: string
+  folder: string
 ): Promise<ManifestPlugin[] | null> {
   try {
-    const response = await fetch(`${MANIFEST_BASE_URL}/${jellyfinMajor}/manifest.json`);
-    if (!response.ok) return null;
-    return (await response.json()) as ManifestPlugin[];
-  } catch {
+    const response = await fetch(`${MANIFEST_BASE_URL}/${folder}/manifest.json`, {
+      signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const manifest: unknown = await response.json();
+    if (!Array.isArray(manifest)) throw new Error("Manifest is not a list");
+    return manifest as ManifestPlugin[];
+  } catch (error) {
+    console.warn(`Could not fetch the ${folder} manifest:`, error);
     return null;
   }
 }
 
 // Supported Jellyfin lines, newest first; the first entry is the recommended upgrade target
-export const JELLYFIN_VERSIONS = ["12.0", "10.11", "10.10"];
+// `folder` is the manifest directory; `name` is what users call that line. They differ
+// for Jellyfin 12, where the "12.0" folder also holds builds for 12.1 and later.
+const JELLYFIN_LINES = [
+  { folder: "12.0", name: "12" },
+  { folder: "10.11", name: "10.11" },
+  { folder: "10.10", name: "10.10" },
+] as const;
 
 export async function getSupportedVersions(): Promise<SupportedVersion[]> {
   // Return cached versions if still valid
-  if (cachedVersions && Date.now() - lastFetch < CACHE_TTL) {
+  if (cachedVersions && Date.now() < cacheExpiry) {
     return cachedVersions;
   }
 
   const versions: SupportedVersion[] = [];
-  const manifests = await Promise.all(JELLYFIN_VERSIONS.map(fetchManifest));
+  const manifests = await Promise.all(JELLYFIN_LINES.map((line) => fetchManifest(line.folder)));
 
-  for (const [i, jellyfinMajor] of JELLYFIN_VERSIONS.entries()) {
+  for (const [i, line] of JELLYFIN_LINES.entries()) {
     const manifest = manifests[i];
-    if (!manifest) continue;
+    if (!manifest) {
+      const lastGood = lastGoodVersions.get(line.folder);
+      if (lastGood) versions.push(lastGood);
+      continue;
+    }
 
     // Find the Intro Skipper plugin by name
     const introSkipper = manifest.find(
@@ -61,22 +81,35 @@ export async function getSupportedVersions(): Promise<SupportedVersion[]> {
       // Get the latest version (first in the array)
       const latest = introSkipper.versions[0];
       if (latest) {
-        versions.push({
-          jellyfinVersion: jellyfinMajor,
+        const version: SupportedVersion = {
+          jellyfinVersion: line.name,
           pluginVersion: latest.version,
           targetAbi: latest.targetAbi,
           lastUpdated: latest.timestamp,
-        });
+        };
+        versions.push(version);
+        lastGoodVersions.set(line.folder, version);
       }
     }
   }
 
-  // Don't cache a partial result, or a failed fetch hides that line for the whole TTL
-  if (manifests.every(Boolean)) {
-    cachedVersions = versions;
-    lastFetch = Date.now();
-  }
+  // Retry soon after a failed fetch, or it hides that line for the whole TTL
+  cachedVersions = versions;
+  cacheExpiry = Date.now() + (manifests.every(Boolean) ? CACHE_TTL : RETRY_TTL);
   return versions;
+}
+
+// Remove trailing .0 from version (e.g., 10.11.6.0 -> 10.11.6)
+function formatTargetAbi(targetAbi: string): string {
+  return targetAbi.replace(/\.0$/, "");
+}
+
+// Describes the upgrade target, e.g. "the newest Jellyfin 12 release (12.4.0 or newer)"
+export function formatRecommendedVersion(versions: SupportedVersion[]): string {
+  const { name } = JELLYFIN_LINES[0];
+  const newest = versions.find((v) => v.jellyfinVersion === name);
+  const minimum = newest ? ` (${formatTargetAbi(newest.targetAbi)} or newer)` : "";
+  return `the newest Jellyfin ${name} release${minimum}`;
 }
 
 export function formatSupportedVersions(versions: SupportedVersion[]): string {
@@ -90,8 +123,7 @@ export function formatSupportedVersions(versions: SupportedVersion[]): string {
       month: "short",
       day: "numeric",
     });
-    // Remove trailing .0 from version (e.g., 10.11.6.0 -> 10.11.6)
-    const targetAbi = v.targetAbi.replace(/\.0$/, "");
+    const targetAbi = formatTargetAbi(v.targetAbi);
     return `- **Jellyfin ${v.jellyfinVersion}**: Requires ${targetAbi}+ (Plugin v${v.pluginVersion}, updated ${date})`;
   });
 

@@ -6,6 +6,11 @@ on:
       - main
   workflow_dispatch:
 
+# Only the newest commit may publish, or a slow older build could overwrite :main
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
@@ -25,5 +30,8 @@ jobs:
 
           - name: 'Build Inventory Image'
             run: |
-              docker build . --tag ghcr.io/intro-skipper/discordbot:main
+              docker build . \
+                --tag ghcr.io/intro-skipper/discordbot:main \
+                --tag ghcr.io/intro-skipper/discordbot:sha-${{ github.sha }}
+              docker push ghcr.io/intro-skipper/discordbot:sha-${{ github.sha }}
               docker push ghcr.io/intro-skipper/discordbot:main

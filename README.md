@@ -62,6 +62,10 @@ KILO_API_KEY=your_kilo_api_key
 
 # Optional: Organization ID for Kilo Code API
 KILO_ORGID=your_organization_id
+
+# Optional: Where the model chosen with /model is saved (default: /data)
+# Leave this out in Docker and mount a volume at /data
+DATA_DIR=.
 ```
 
 ### 4. Deploy slash commands
@@ -69,6 +73,8 @@ KILO_ORGID=your_organization_id
 ```bash
 bun run deploy-commands
 ```
+
+Run this again whenever `deploy-commands.ts` changes.
 
 ### 5. Start the bot
 
@@ -86,6 +92,10 @@ bun run start  # Production
 | `/model`                 | View current LLM model and available models      |
 | `/model set:<model_id>`  | Change the LLM model used for responses          |
 | `/help`                  | Show help and useful links                       |
+
+`/model` only works in a server and needs the Ban Members and Kick Members permissions.
+
+To limit AI usage, each user can ask one question every 10 seconds, and the bot answers at most 5 questions at a time. Both limits are set in `limits.ts`.
 
 ## Customizing the FAQ
 

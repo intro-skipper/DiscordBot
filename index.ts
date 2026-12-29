@@ -2,7 +2,9 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  MessageFlags,
   Partials,
+  PermissionFlagsBits,
   inlineCode,
   type AutocompleteInteraction,
   type ChatInputCommandInteraction,
@@ -21,6 +23,7 @@ const THUMBS_DOWN = "👎";
 const QUESTION_MARK = "❓";
 const GREEN_CHECKMARK = "✅";
 import { askFAQ, formatCost, type FAQResult, getAvailableModels, getCurrentModel, setCurrentModel, type ModelInfo } from "./kilo";
+import { MAX_QUESTION_LENGTH, RequestLimiter } from "./limits";
 import { getSupportedVersions, formatSupportedVersions } from "./versions";
 
 // Channel name to listen for direct questions
@@ -34,6 +37,27 @@ const DEVELOPER_ROLE_NAME = "Developer";
 
 // Track messages being processed to prevent duplicate responses
 const processingMessages = new Set<string>();
+
+// Limits how often users can trigger billed AI requests
+const requestLimiter = new RequestLimiter();
+const LIMIT_MESSAGES = {
+  cooldown: "⏳ Please wait a few seconds before asking another question.",
+  busy: "⏳ I'm answering a lot of questions right now. Please try again in a moment.",
+};
+
+// Permissions needed to use /model (also set as the command's default in deploy-commands.ts)
+const MODEL_COMMAND_PERMISSIONS =
+  PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers;
+
+// Sends an error notice. The notice can fail too (e.g. the question was deleted or
+// the interaction expired), and there is nothing left to do then but log it.
+async function sendNotice(send: () => Promise<unknown>): Promise<void> {
+  try {
+    await send();
+  } catch (error) {
+    console.error("Could not send notice:", error);
+  }
+}
 
 // Wrap URLs in inline code to suppress Discord embeds, but preserve channel mentions
 function suppressEmbeds(text: string): string {
@@ -78,6 +102,14 @@ const client = new Client({
     Partials.Reaction,
     Partials.User,
   ],
+  // Answers are generated text, so never let them ping anyone but the asker
+  allowedMentions: { parse: [], repliedUser: true },
+});
+
+// discord.js also reports rejected event handlers here. Without this listener
+// a single failed API call would end the process.
+client.on(Events.Error, (error) => {
+  console.error("Discord client error:", error);
 });
 
 // Bot ready event
@@ -111,11 +143,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
-// Check if a guild member has the Developer role
-function hasDeveloperRole(message: Message): boolean {
-  return message.member?.roles.cache.some(
-    (role) => role.name === DEVELOPER_ROLE_NAME
-  ) ?? false;
+// Check if a message's author has the Developer role
+async function hasDeveloperRole(message: Message): Promise<boolean> {
+  // message.member only looks in the cache, which is mostly empty after a restart
+  let member = message.member;
+  if (!member && message.guild && !message.webhookId) {
+    try {
+      member = await message.guild.members.fetch(message.author.id);
+    } catch (error) {
+      console.warn("Could not fetch message author:", error);
+    }
+  }
+  return member ? memberHasDeveloperRole(member) : false;
 }
 
 // Check if a guild member has the Developer role (for GuildMember)
@@ -174,6 +213,13 @@ client.on(Events.MessageReactionAdd, async (reaction: MessageReaction | PartialM
   const question = reaction.message.content?.trim();
   if (!question) return;
 
+  // Answer the question. Unless that worked, leave the question mark in place
+  // so the message doesn't look handled.
+  const answered = await handleChannelQuestion(reaction.message as Message, question, {
+    skipCooldown: true,
+  });
+  if (!answered) return;
+
   // Remove the question mark reaction and add a green checkmark
   try {
     await reaction.users.remove(user.id);
@@ -187,9 +233,6 @@ client.on(Events.MessageReactionAdd, async (reaction: MessageReaction | PartialM
   } catch (error) {
     console.error("Could not add checkmark reaction:", error);
   }
-
-  // Answer the question
-  await handleChannelQuestion(reaction.message as Message, question);
 });
 
 // Handle direct messages in the support channel
@@ -208,14 +251,14 @@ client.on(Events.MessageCreate, async (message) => {
   // If this is a reply, check for Developer role involvement
   if (message.reference?.messageId) {
     // If a Developer replies to a user message, don't respond (Developer is handling it)
-    if (hasDeveloperRole(message)) return;
+    if (await hasDeveloperRole(message)) return;
 
     try {
       const referencedMessage = await message.channel.messages.fetch(
         message.reference.messageId
       );
       // If a user replies to a Developer message, don't respond (Developer is handling it)
-      if (hasDeveloperRole(referencedMessage)) return;
+      if (await hasDeveloperRole(referencedMessage)) return;
     } catch {
       // If we can't fetch the referenced message, continue normally
     }
@@ -237,12 +280,24 @@ async function addRatingReactions(message: Message): Promise<void> {
   }
 }
 
-async function handleChannelQuestion(message: Message, question: string) {
+// Returns whether an answer was delivered
+async function handleChannelQuestion(
+  message: Message,
+  question: string,
+  options: { skipCooldown?: boolean } = {}
+): Promise<boolean> {
   // Prevent duplicate processing of the same message
   if (processingMessages.has(message.id)) {
-    return;
+    return false;
+  }
+
+  const limit = requestLimiter.tryAcquire(message.author.id, options);
+  if (!limit.allowed) {
+    await sendNotice(() => message.reply(LIMIT_MESSAGES[limit.reason]));
+    return false;
   }
   processingMessages.add(message.id);
+  let answered = false;
 
   try {
     // Show typing indicator while processing
@@ -252,7 +307,11 @@ async function handleChannelQuestion(message: Message, question: string) {
 
     // Use channel ID + user ID for conversation context
     const conversationId = `${message.channelId}-${message.author.id}`;
-    const result = await askFAQ(faqContent, question, conversationId);
+    const result = await askFAQ(
+      faqContent,
+      question.slice(0, MAX_QUESTION_LENGTH),
+      conversationId
+    );
     const footer = formatCostFooter(result);
     const truncationMarker = "...\n\n*(Response truncated)*";
     const answerBudget = 1900 - footer.length - truncationMarker.length;
@@ -264,6 +323,7 @@ async function handleChannelQuestion(message: Message, question: string) {
 
     let replyMessage: Message;
     replyMessage = await message.reply(response);
+    answered = true;
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)
@@ -272,22 +332,40 @@ async function handleChannelQuestion(message: Message, question: string) {
     await addRatingReactions(replyMessage);
   } catch (error) {
     console.error("Error handling channel question:", error);
-    await message.reply(
+    await sendNotice(() => message.reply(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
-    );
+    ));
   } finally {
-    // Clean up after processing (allow re-processing after 30 seconds)
-    setTimeout(() => processingMessages.delete(message.id), 30000);
+    limit.release();
+    if (answered) {
+      // Clean up after processing (allow re-processing after 30 seconds)
+      setTimeout(() => processingMessages.delete(message.id), 30000);
+    } else {
+      // Nothing was answered, so allow an immediate retry
+      processingMessages.delete(message.id);
+    }
   }
+  return answered;
 }
 
 async function handleAskCommand(interaction: ChatInputCommandInteraction) {
-  const question = interaction.options.getString("question", true);
+  const question = interaction.options
+    .getString("question", true)
+    .slice(0, MAX_QUESTION_LENGTH);
 
-  // Defer reply since AI response may take a moment
-  await interaction.deferReply();
+  const limit = requestLimiter.tryAcquire(interaction.user.id);
+  if (!limit.allowed) {
+    await sendNotice(() => interaction.reply({
+      content: LIMIT_MESSAGES[limit.reason],
+      flags: MessageFlags.Ephemeral,
+    }));
+    return;
+  }
 
   try {
+    // Defer reply since AI response may take a moment
+    await interaction.deferReply();
+
     // Use channel ID + user ID for conversation context
     const conversationId = `${interaction.channelId}-${interaction.user.id}`;
     const result = await askFAQ(faqContent, question, conversationId);
@@ -310,9 +388,11 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     await addRatingReactions(replyMessage);
   } catch (error) {
     console.error("Error handling ask command:", error);
-    await interaction.editReply(
+    await sendNotice(() => interaction.editReply(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
-    );
+    ));
+  } finally {
+    limit.release();
   }
 }
 
@@ -333,9 +413,9 @@ ${versionInfo}
     await interaction.editReply(message);
   } catch (error) {
     console.error("Error fetching versions:", error);
-    await interaction.editReply(
+    await sendNotice(() => interaction.editReply(
       "❌ Sorry, I couldn't fetch the version information. Please check <https://github.com/intro-skipper/intro-skipper> for the latest requirements."
-    );
+    ));
   }
 }
 
@@ -365,7 +445,16 @@ I'm here to help answer your questions about the Intro Skipper plugin for Jellyf
 }
 
 async function handleModelCommand(interaction: ChatInputCommandInteraction) {
-  const newModel = interaction.options.getString("set");
+  // Discord normally enforces this, but only for the command as it was last deployed
+  if (!interaction.inGuild() || !interaction.memberPermissions.has(MODEL_COMMAND_PERMISSIONS)) {
+    await interaction.reply({
+      content: "❌ You don't have permission to use this command.",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const newModel = interaction.options.getString("set")?.trim();
 
   await interaction.deferReply();
 
@@ -373,7 +462,7 @@ async function handleModelCommand(interaction: ChatInputCommandInteraction) {
   if (!newModel) {
     try {
       const currentModel = getCurrentModel();
-      const models = await getAvailableModels();
+      const models = await getCachedModels();
 
       // Show first 20 models to avoid message length issues
       const displayModels = models.slice(0, 20);
@@ -400,22 +489,51 @@ Use \`/model set:<model_id>\` to change the model.`;
       await interaction.editReply(message);
     } catch (error) {
       console.error("Error fetching models:", error);
-      await interaction.editReply(
+      await sendNotice(() => interaction.editReply(
         `**Current model:** \`${getCurrentModel()}\`\n\n❌ Could not fetch available models from API.`
-      );
+      ));
     }
     return;
   }
 
+  // Autocomplete only suggests values, so check what was actually entered
+  let models: ModelInfo[];
+  try {
+    models = await getCachedModels();
+  } catch (error) {
+    console.error("Error fetching models:", error);
+    await sendNotice(() => interaction.editReply(
+      "❌ Could not check that model against the available models, so nothing was changed. Please try again later."
+    ));
+    return;
+  }
+  if (!models.some((m) => m.id === newModel)) {
+    await interaction.editReply(
+      "❌ That model isn't available, so nothing was changed. Pick one of the suggestions shown while typing."
+    );
+    return;
+  }
+
   // Set new model
-  setCurrentModel(newModel);
-  await interaction.editReply(`✅ Model changed to: \`${newModel}\``);
+  const persisted = setCurrentModel(newModel);
+  const warning = persisted
+    ? ""
+    : "\n⚠️ The change could not be saved, so it will be lost when the bot restarts.";
+  await interaction.editReply(`✅ Model changed to: \`${newModel}\`${warning}`);
 }
 
 // Cache for models to avoid repeated API calls
 let cachedModels: ModelInfo[] | null = null;
 let modelsCacheTime = 0;
 const MODELS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+async function getCachedModels(): Promise<ModelInfo[]> {
+  if (!cachedModels || Date.now() - modelsCacheTime > MODELS_CACHE_TTL) {
+    cachedModels = await getAvailableModels();
+    modelsCacheTime = Date.now();
+  }
+  return cachedModels;
+}
 
 async function handleModelAutocomplete(interaction: AutocompleteInteraction) {
   const focusedOption = interaction.options.getFocused(true);
@@ -426,16 +544,11 @@ async function handleModelAutocomplete(interaction: AutocompleteInteraction) {
   }
 
   try {
-    // Use cached models if available and not expired
-    const now = Date.now();
-    if (!cachedModels || now - modelsCacheTime > MODELS_CACHE_TTL) {
-      cachedModels = await getAvailableModels();
-      modelsCacheTime = now;
-    }
+    const models = await getCachedModels();
 
     // Filter models based on user input
     const query = focusedOption.value.toLowerCase();
-    const filtered = cachedModels
+    const filtered = models
       .filter((m) => m.id.toLowerCase().includes(query))
       .slice(0, 25) // Discord limits to 25 choices
       .map((m) => ({
@@ -446,7 +559,7 @@ async function handleModelAutocomplete(interaction: AutocompleteInteraction) {
     await interaction.respond(filtered);
   } catch (error) {
     console.error("Error in model autocomplete:", error);
-    await interaction.respond([]);
+    await sendNotice(() => interaction.respond([]));
   }
 }
 
