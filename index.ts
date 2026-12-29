@@ -199,6 +199,9 @@ client.on(Events.MessageReactionAdd, async (reaction: MessageReaction | PartialM
   const channel = reaction.message.channel;
   if (!("name" in channel) || channel.name !== SUPPORT_REACTION_CHANNEL_NAME) return;
 
+  // The bot's own checkmark means this message has already been answered
+  if (reaction.message.reactions.cache.get(GREEN_CHECKMARK)?.me) return;
+
   // Check if the user who reacted has the Developer role
   let member;
   try {
@@ -293,7 +296,10 @@ async function handleChannelQuestion(
 
   const limit = requestLimiter.tryAcquire(message.author.id, options);
   if (!limit.allowed) {
-    await sendNotice(() => message.reply(LIMIT_MESSAGES[limit.reason]));
+    // Don't answer every rejected message, or one user could make the bot flood the channel
+    if (limit.notify || options.skipCooldown) {
+      await sendNotice(() => message.reply(LIMIT_MESSAGES[limit.reason]));
+    }
     return false;
   }
   processingMessages.add(message.id);
@@ -336,7 +342,7 @@ async function handleChannelQuestion(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
-    limit.release();
+    limit.release(answered);
     if (answered) {
       // Clean up after processing (allow re-processing after 30 seconds)
       setTimeout(() => processingMessages.delete(message.id), 30000);
@@ -361,6 +367,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     }));
     return;
   }
+  let answered = false;
 
   try {
     // Defer reply since AI response may take a moment
@@ -380,6 +387,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
 
     let replyMessage: Message;
     replyMessage = await interaction.editReply(response);
+    answered = true;
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)
@@ -392,7 +400,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
-    limit.release();
+    limit.release(answered);
   }
 }
 

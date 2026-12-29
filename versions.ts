@@ -19,7 +19,7 @@ interface SupportedVersion {
   lastUpdated: string;
 }
 
-// Cache the versions for 1 hour, or briefly if a manifest could not be fetched
+// Cache the versions for 1 hour, or briefly if a line is missing or outdated
 let cachedVersions: SupportedVersion[] | null = null;
 let cacheExpiry = 0;
 const CACHE_TTL = 60 * 60 * 1000; // 1 hour
@@ -63,10 +63,12 @@ export async function getSupportedVersions(): Promise<SupportedVersion[]> {
 
   const versions: SupportedVersion[] = [];
   const manifests = await Promise.all(JELLYFIN_LINES.map((line) => fetchManifest(line.folder)));
+  let complete = true;
 
   for (const [i, line] of JELLYFIN_LINES.entries()) {
     const manifest = manifests[i];
     if (!manifest) {
+      complete = false;
       const lastGood = lastGoodVersions.get(line.folder);
       if (lastGood) versions.push(lastGood);
       continue;
@@ -77,25 +79,28 @@ export async function getSupportedVersions(): Promise<SupportedVersion[]> {
       (plugin) => plugin.name === "Intro Skipper"
     );
 
-    if (introSkipper && introSkipper.versions.length > 0) {
-      // Get the latest version (first in the array)
-      const latest = introSkipper.versions[0];
-      if (latest) {
-        const version: SupportedVersion = {
-          jellyfinVersion: line.name,
-          pluginVersion: latest.version,
-          targetAbi: latest.targetAbi,
-          lastUpdated: latest.timestamp,
-        };
-        versions.push(version);
-        lastGoodVersions.set(line.folder, version);
-      }
+    // Get the latest version (first in the array)
+    const latest = introSkipper?.versions?.[0];
+    if (!latest) {
+      // The manifest loaded but no longer offers the plugin, so the old entry is wrong
+      complete = false;
+      lastGoodVersions.delete(line.folder);
+      continue;
     }
+
+    const version: SupportedVersion = {
+      jellyfinVersion: line.name,
+      pluginVersion: latest.version,
+      targetAbi: latest.targetAbi,
+      lastUpdated: latest.timestamp,
+    };
+    versions.push(version);
+    lastGoodVersions.set(line.folder, version);
   }
 
-  // Retry soon after a failed fetch, or it hides that line for the whole TTL
+  // Retry soon if a line is missing or outdated, rather than after the whole TTL
   cachedVersions = versions;
-  cacheExpiry = Date.now() + (manifests.every(Boolean) ? CACHE_TTL : RETRY_TTL);
+  cacheExpiry = Date.now() + (complete ? CACHE_TTL : RETRY_TTL);
   return versions;
 }
 

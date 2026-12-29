@@ -266,8 +266,14 @@ ${faqContent}`;
 
   // Save assistant response to history
   if (conversationId) {
-    history.push({ role: "assistant", content: answer });
-    conversationHistory.set(conversationId, trimHistory(history));
+    // Add to the current history, as another question may have finished meanwhile
+    const current = conversationHistory.get(conversationId) ?? [];
+    conversationHistory.set(conversationId, trimHistory([
+      ...current,
+      { role: "user", content: userQuestion },
+      { role: "assistant", content: answer },
+    ]));
+    conversationTimestamps.set(conversationId, Date.now());
   }
 
   return result;

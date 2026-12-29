@@ -17,6 +17,8 @@ permissions:
 
 jobs:
       push-image:
+        # Manual runs can be started from any branch, but only main may publish :main
+        if: github.ref == 'refs/heads/main'
         runs-on: ubuntu-latest
         steps:
           - name: 'Checkout GitHub Action'

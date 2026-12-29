@@ -64,8 +64,8 @@ KILO_API_KEY=your_kilo_api_key
 KILO_ORGID=your_organization_id
 
 # Optional: Where the model chosen with /model is saved (default: /data)
-# Leave this out in Docker and mount a volume at /data
-DATA_DIR=.
+# Keep the default in Docker and mount a volume there. For local development, use "."
+# DATA_DIR=.
 ```
 
 ### 4. Deploy slash commands
