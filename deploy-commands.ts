@@ -1,4 +1,4 @@
-import { InteractionContextType, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } from "discord.js";
+import { REST, Routes, SlashCommandBuilder } from "discord.js";
 import { MAX_QUESTION_LENGTH } from "./limits";
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
@@ -31,19 +31,6 @@ const commands = [
   new SlashCommandBuilder()
     .setName("help")
     .setDescription("Show help information about the Intro Skipper support bot"),
-  new SlashCommandBuilder()
-    .setName("model")
-    .setDescription("View or change the current LLM model")
-    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers)
-    // Member permissions don't apply in DMs, where anyone could use the command
-    .setContexts(InteractionContextType.Guild)
-    .addStringOption((option) =>
-      option
-        .setName("set")
-        .setDescription("Set a new model (leave empty to see current model)")
-        .setRequired(false)
-        .setAutocomplete(true)
-    ),
 ].map((command) => command.toJSON());
 
 const rest = new REST().setToken(token);

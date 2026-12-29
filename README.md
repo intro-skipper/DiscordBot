@@ -1,6 +1,6 @@
 # Intro Skipper Support Bot
 
-A Discord bot that answers common support questions about the [Intro Skipper](https://github.com/intro-skipper/intro-skipper) Jellyfin plugin using AI.
+A Discord bot that answers common support questions about the [Intro Skipper](https://github.com/intro-skipper/intro-skipper) Jellyfin plugin using Claude Haiku.
 
 ## Setup
 
@@ -57,15 +57,8 @@ DISCORD_CLIENT_ID=your_application_id
 # Optional: For faster command registration during development
 DISCORD_GUILD_ID=your_test_server_id
 
-# Kilo Code API Key
-KILO_API_KEY=your_kilo_api_key
-
-# Optional: Organization ID for Kilo Code API
-KILO_ORGID=your_organization_id
-
-# Optional: Where the model chosen with /model is saved (default: /data)
-# Keep the default in Docker and mount a volume there. For local development, use "."
-# DATA_DIR=.
+# Claude API key (from https://platform.claude.com/settings/keys)
+ANTHROPIC_API_KEY=your_claude_api_key
 ```
 
 ### 4. Deploy slash commands
@@ -89,13 +82,11 @@ bun run start  # Production
 | ------------------------ | ------------------------------------------------ |
 | `/ask <question>`        | Ask a question about Intro Skipper               |
 | `/versions`              | Show supported Jellyfin versions                 |
-| `/model`                 | View current LLM model and available models      |
-| `/model set:<model_id>`  | Change the LLM model used for responses          |
 | `/help`                  | Show help and useful links                       |
 
-`/model` only works in a server and needs the Ban Members and Kick Members permissions.
+Messages unrelated to Intro Skipper are ignored in the support channel. For `/ask`, only the user who asked sees a short notice.
 
-To limit AI usage, each user can ask one question every 10 seconds, and the bot answers at most 5 questions at a time. Both limits are set in `limits.ts`.
+To limit AI usage, each user can ask one question every 10 seconds, and the bot answers at most 5 questions at a time. Ignored messages don't start the 10-second wait. The bot also stops answering for the day once it has spent $1 on Claude, and starts again at midnight UTC. That total is kept in memory, so restarting the bot resets it. All limits are set in `limits.ts`.
 
 ## Customizing the FAQ
 

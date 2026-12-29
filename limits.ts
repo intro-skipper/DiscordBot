@@ -7,10 +7,54 @@ const USER_COOLDOWN_MS = 10_000;
 // Most questions answered at the same time, across all users
 const MAX_CONCURRENT_REQUESTS = 5;
 
+// Most to spend on Claude per day (UTC), across all users
+const DAILY_BUDGET_USD = 1;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Adds up what the replies cost. The total is kept in memory, so a restart resets it.
+export class DailyBudget {
+  private day = 0;
+  private spent = 0;
+
+  constructor(private readonly limitUsd = DAILY_BUDGET_USD) {}
+
+  add(costUsd: number): void {
+    this.startNewDay();
+    const wasExhausted = this.exhausted;
+    this.spent += costUsd;
+    if (!wasExhausted && this.exhausted) {
+      console.warn(`Daily budget of $${this.limitUsd} reached, no more questions until midnight UTC`);
+    }
+  }
+
+  get exhausted(): boolean {
+    this.startNewDay();
+    return this.spent >= this.limitUsd;
+  }
+
+  // When the next day starts (Unix time in milliseconds)
+  get resetsAt(): number {
+    return (Math.floor(Date.now() / DAY_MS) + 1) * DAY_MS;
+  }
+
+  private startNewDay(): void {
+    const today = Math.floor(Date.now() / DAY_MS);
+    if (today === this.day) return;
+    this.day = today;
+    this.spent = 0;
+  }
+}
+
+// Shared by the Claude client, which adds costs, and the request limiter
+export const dailyBudget = new DailyBudget();
+
+export type LimitReason = "cooldown" | "busy" | "budget";
+
 export type LimitResult =
   | { allowed: true; release: (answered: boolean) => void }
   // `notify` is false if the user was already told recently
-  | { allowed: false; reason: "cooldown" | "busy"; notify: boolean };
+  | { allowed: false; reason: LimitReason; notify: boolean };
 
 // Every question is a billed request, so limit how fast they can be asked
 export class RequestLimiter {
@@ -21,12 +65,13 @@ export class RequestLimiter {
 
   constructor(
     private readonly cooldownMs = USER_COOLDOWN_MS,
-    private readonly maxConcurrent = MAX_CONCURRENT_REQUESTS
+    private readonly maxConcurrent = MAX_CONCURRENT_REQUESTS,
+    private readonly budget = dailyBudget
   ) {}
 
-  // Call `release` once the question has been handled. If it went unanswered,
-  // the user may retry right away. Developers answering on someone's behalf can
-  // skip that user's cooldown, but not the global cap.
+  // Call `release` once the question has been handled. If it went unanswered
+  // or was ignored as unrelated, the user may ask again right away. Developers answering on someone's behalf can
+  // skip that user's cooldown, but not the global caps.
   tryAcquire(userId: string, options: { skipCooldown?: boolean } = {}): LimitResult {
     const now = Date.now();
     for (const map of [this.cooldowns, this.notices]) {
@@ -35,11 +80,15 @@ export class RequestLimiter {
       }
     }
 
+    if (this.budget.exhausted) {
+      // Tell each user only once a day
+      return this.reject(userId, "budget", this.budget.resetsAt);
+    }
     if (!options.skipCooldown && this.cooldowns.has(userId)) {
-      return this.reject(userId, "cooldown", now);
+      return this.reject(userId, "cooldown", now + this.cooldownMs);
     }
     if (this.active >= this.maxConcurrent) {
-      return this.reject(userId, "busy", now);
+      return this.reject(userId, "busy", now + this.cooldownMs);
     }
 
     const cooldownEnd = now + this.cooldownMs;
@@ -61,9 +110,9 @@ export class RequestLimiter {
     };
   }
 
-  private reject(userId: string, reason: "cooldown" | "busy", now: number): LimitResult {
+  private reject(userId: string, reason: LimitReason, noticeExpiry: number): LimitResult {
     const notify = !this.notices.has(userId);
-    if (notify) this.notices.set(userId, now + this.cooldownMs);
+    if (notify) this.notices.set(userId, noticeExpiry);
     return { allowed: false, reason, notify };
   }
 }

@@ -1,35 +1,29 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { RequestLimiter } from "./limits";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { DailyBudget, dailyBudget, RequestLimiter } from "./limits";
 
-// kilo.ts reads its settings when it loads, so set them before importing it
-const originalEnv = { KILO_API_KEY: process.env.KILO_API_KEY, DATA_DIR: process.env.DATA_DIR };
+const originalApiKey = process.env.ANTHROPIC_API_KEY;
 const originalFetch = globalThis.fetch;
 const originalNow = Date.now;
-const tempDir = mkdtempSync(join(tmpdir(), "discordbot-test-"));
-const dataDir = join(tempDir, "data");
-process.env.KILO_API_KEY = "test-key";
-process.env.DATA_DIR = dataDir;
+process.env.ANTHROPIC_API_KEY = "test-key";
 
-const kilo: typeof import("./kilo") = await import("./kilo?reliability" as string);
-const versions: typeof import("./versions") = await import("./versions?reliability" as string);
-
-const FALLBACK = "google/gemini-3-flash-preview";
-let completions: Record<string, () => Response | Promise<Response>>;
-let requests: { model: string; messages: { role: string; content: string }[] }[];
+let respond: () => Response | Promise<Response>;
+let requests: { model: string; system: { text: string }[]; messages: { role: string; content: string }[] }[];
 let failingManifests: Set<string>;
 let emptyManifests: Set<string>;
 
-const reply = (content: string | null) => () => Response.json({ choices: [{ message: { content } }] });
+const reply = (answer: string | null, related = true, stop_reason = "end_turn") => () => Response.json({
+  model: "claude-haiku-5-5",
+  stop_reason,
+  content: [{ type: "thinking", thinking: "", signature: "" }, ...(answer === null ? [] : [{ type: "text", text: JSON.stringify({ related, answer }) }])],
+  usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 10_000, output_tokens: 200 },
+});
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = String(input);
-  if (url.includes("/chat/completions")) {
+  if (url.includes("/v1/messages")) {
     const body = JSON.parse(String(init?.body));
     requests.push(body);
-    return (completions[body.model] ?? reply("default answer"))();
+    return respond();
   }
   const folder = url.match(/@master\/([^/]+)\//)?.[1] ?? "";
   if (failingManifests.has(folder)) return new Response("down", { status: 503 });
@@ -40,8 +34,12 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }]);
 }) as unknown as typeof fetch;
 
+// The Claude client keeps the fetch it finds when it is created, so import it after the mock
+const claude: typeof import("./claude") = await import("./claude?reliability" as string);
+const versions: typeof import("./versions") = await import("./versions?reliability" as string);
+
 beforeEach(() => {
-  completions = {};
+  respond = reply("default answer");
   requests = [];
   failingManifests = new Set();
   emptyManifests = new Set();
@@ -50,70 +48,111 @@ beforeEach(() => {
 afterAll(() => {
   globalThis.fetch = originalFetch;
   Date.now = originalNow;
-  for (const [key, value] of Object.entries(originalEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  rmSync(tempDir, { recursive: true, force: true });
+  if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+  else process.env.ANTHROPIC_API_KEY = originalApiKey;
 });
 
-describe("askFAQ fallback", () => {
+describe("askFAQ failures", () => {
+  const networkError = () => { throw new TypeError("connection reset"); };
+  const serverError = () => new Response("nope", { status: 500 });
   const failures: Record<string, () => Response> = {
-    "a network error": () => { throw new TypeError("connection reset"); },
-    "an HTTP error": () => new Response("nope", { status: 500 }),
+    "a network error": networkError,
+    "an HTTP error": serverError,
     "an empty answer": reply(""),
-    "a null answer": reply(null),
-    "a response without choices": () => Response.json({ error: "overloaded" }),
+    "an answer without text": reply(null),
+    "a cut-off answer": reply("partial", true, "max_tokens"),
   };
 
   for (const [name, failure] of Object.entries(failures)) {
-    test(`uses the fallback model after ${name}`, async () => {
-      completions = { [kilo.getCurrentModel()]: failure, [FALLBACK]: reply("fallback answer") };
-      expect((await kilo.askFAQ("faq", "question")).answer).toBe("fallback answer");
-      expect(requests).toHaveLength(2);
+    test(`rejects after ${name}`, async () => {
+      respond = failure;
+      await expect(claude.askFAQ("faq", "question")).rejects.toThrow();
     });
   }
 
-  test("fails when every model fails", async () => {
-    completions = { [kilo.getCurrentModel()]: reply(""), [FALLBACK]: reply("") };
-    await expect(kilo.askFAQ("faq", "question")).rejects.toThrow("no answer text");
-  });
+  for (const [name, failure] of Object.entries({ networkError, serverError })) {
+    test(`retries once after a ${name}`, async () => {
+      respond = () => {
+        respond = reply("second try");
+        return failure();
+      };
+      expect((await claude.askFAQ("faq", "question"))?.answer).toBe("second try");
+    });
+  }
 });
 
 test("history always starts with a user message", async () => {
-  for (let i = 1; i <= 8; i++) await kilo.askFAQ("faq", `question ${i}`, "conversation");
+  for (let i = 1; i <= 8; i++) await claude.askFAQ("faq", `question ${i}`, "conversation");
   for (const { messages } of requests) {
-    expect(messages[1]?.role).toBe("user");
-    expect(messages.length).toBeLessThanOrEqual(11);
+    expect(messages[0]?.role).toBe("user");
+    expect(messages.length).toBeLessThanOrEqual(10);
   }
   expect(requests.at(-1)?.messages.at(-1)?.content).toBe("question 8");
 });
 
+test("unrelated questions get no answer and stay out of the history", async () => {
+  respond = reply("ignored text", false);
+  expect(await claude.askFAQ("faq", "write me a poem", "unrelated")).toBeNull();
+  respond = reply("default answer");
+  await claude.askFAQ("faq", "real question", "unrelated");
+  expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["real question"]);
+});
+
+test("a safety refusal is treated like an unrelated question", async () => {
+  respond = () => Response.json({ stop_reason: "refusal", stop_details: null, content: [], usage: { input_tokens: 0, output_tokens: 0 } });
+  expect(await claude.askFAQ("faq", "question")).toBeNull();
+});
+
+test("unrelated replies count towards the daily budget", async () => {
+  const add = spyOn(dailyBudget, "add");
+  respond = reply("", false);
+  await claude.askFAQ("faq", "question");
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(add.mock.calls[0]?.[0]).toBeCloseTo(0.000335, 9);
+  add.mockRestore();
+});
+
+test("a long rate-limit wait is cut short", async () => {
+  const originalTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => originalTimeout.call(AbortSignal, ms === 90_000 ? 50 : ms);
+  try {
+    respond = () => new Response("slow down", { status: 429, headers: { "retry-after": "600" } });
+    await expect(claude.askFAQ("faq", "question")).rejects.toThrow();
+    expect(requests).toHaveLength(1);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});
+
+test("a question cut inside an emoji is sent as valid text", async () => {
+  await claude.askFAQ("faq", "why? 😀".slice(0, 6));
+  expect(requests[0]?.messages[0]?.content).toBe("why? \ufffd");
+});
+
 test("overlapping questions both stay in the history", async () => {
   let finishFirst = (_: Response) => {};
-  completions = { [kilo.getCurrentModel()]: () => new Promise((resolve) => { finishFirst = resolve; }) };
-  const first = kilo.askFAQ("faq", "first", "overlap");
+  respond = () => new Promise((resolve) => { finishFirst = resolve; });
+  const first = claude.askFAQ("faq", "first", "overlap");
   while (requests.length === 0) await Bun.sleep(1);
-  completions = {};
-  await kilo.askFAQ("faq", "second", "overlap");
+  respond = reply("default answer");
+  await claude.askFAQ("faq", "second", "overlap");
   finishFirst(reply("first answer")());
   await first;
-  await kilo.askFAQ("faq", "third", "overlap");
-  expect(requests.at(-1)?.messages.slice(1).map((m) => m.content)).toEqual([
+  await claude.askFAQ("faq", "third", "overlap");
+  expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual([
     "second", "default answer", "first", "first answer", "third",
   ]);
 });
 
 test("the prompt recommends a release the plugin supports", async () => {
-  await kilo.askFAQ("faq", "question");
-  expect(requests[0]?.messages[0]?.content).toContain("the newest Jellyfin 12 release (12.4.0 or newer)");
+  await claude.askFAQ("faq", "question");
+  expect(requests[0]?.system[0]?.text).toContain("the newest Jellyfin 12 release (12.4.0 or newer)");
 });
 
-test("setCurrentModel reports whether the model was saved", () => {
-  expect(kilo.setCurrentModel("some/model")).toBe(true); // creates the missing directory
-  rmSync(dataDir, { recursive: true });
-  writeFileSync(dataDir, "a file where the directory should be");
-  expect(kilo.setCurrentModel("some/model")).toBe(false);
+test("reports token use and cost, including cached tokens", async () => {
+  const result = await claude.askFAQ("faq", "question");
+  expect(result?.tokens).toEqual({ prompt: 11_100, completion: 200, total: 11_300, cached: 10_000 });
+  expect(result?.cost).toBeCloseTo(0.000335, 9);
 });
 
 test("a failed manifest fetch keeps the last good version", async () => {
@@ -140,6 +179,26 @@ test("a failed manifest fetch keeps the last good version", async () => {
 });
 
 describe("RequestLimiter", () => {
+  test("stops at the daily budget and starts again the next day", () => {
+    const day = Date.UTC(2026, 0, 1);
+    try {
+      Date.now = () => day + 60_000;
+      const budget = new DailyBudget(1);
+      const limiter = new RequestLimiter(0, 10, budget);
+      budget.add(0.99);
+      expect(limiter.tryAcquire("a").allowed).toBe(true);
+      budget.add(0.01);
+      expect(limiter.tryAcquire("a", { skipCooldown: true })).toEqual({ allowed: false, reason: "budget", notify: true });
+      Date.now = () => day + 23 * 60 * 60 * 1000;
+      expect(limiter.tryAcquire("a")).toEqual({ allowed: false, reason: "budget", notify: false });
+      expect(limiter.tryAcquire("b")).toEqual({ allowed: false, reason: "budget", notify: true });
+      Date.now = () => day + 24 * 60 * 60 * 1000;
+      expect(limiter.tryAcquire("a").allowed).toBe(true);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
   test("applies the cooldown per user, unless skipped", () => {
     const limiter = new RequestLimiter(60_000, 10);
     expect(limiter.tryAcquire("a").allowed).toBe(true);
