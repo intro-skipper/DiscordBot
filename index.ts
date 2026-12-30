@@ -301,7 +301,6 @@ async function handleChannelQuestion(
   }
   processingMessages.add(message.id);
   let answered = false;
-  let smallTalk = false;
   let declined = false;
 
   try {
@@ -333,7 +332,8 @@ async function handleChannelQuestion(
     let replyMessage: Message;
     replyMessage = await message.reply(response);
     answered = true;
-    smallTalk = result.smallTalk;
+    // Adding the reactions takes a moment, which must not delay the cooldown
+    limit.release(true, result.smallTalk);
     result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
@@ -347,9 +347,10 @@ async function handleChannelQuestion(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
+    // Does nothing if the answer was delivered, as that already released it.
     // Declined questions get a public reply too, so they must start the cooldown,
     // or one user could make the bot flood the channel
-    limit.release(answered || declined, smallTalk);
+    limit.release(answered || declined);
     if (answered) {
       // Clean up after processing (allow re-processing after 30 seconds)
       setTimeout(() => processingMessages.delete(message.id), 30000);
@@ -375,7 +376,6 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     return;
   }
   let answered = false;
-  let smallTalk = false;
 
   try {
     // Defer reply since AI response may take a moment
@@ -405,7 +405,8 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     let replyMessage: Message;
     replyMessage = await interaction.editReply(response);
     answered = true;
-    smallTalk = result.smallTalk;
+    // Adding the reactions takes a moment, which must not delay the cooldown
+    limit.release(true, result.smallTalk);
     result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
@@ -419,9 +420,10 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
+    // Does nothing if the answer was delivered, as that already released it.
     // Only the user sees that a question was declined, so it doesn't start a cooldown
     // and a real question can follow right away
-    limit.release(answered, smallTalk);
+    limit.release(answered);
   }
 }
 
