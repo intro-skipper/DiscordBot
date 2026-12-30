@@ -4,6 +4,10 @@ export const MAX_QUESTION_LENGTH = 2000;
 // Minimum time between two questions from the same user
 const USER_COOLDOWN_MS = 10_000;
 
+// Small talk is often followed by a real question, so it only blocks the user
+// until this long after the reply
+const SMALL_TALK_COOLDOWN_MS = 3_000;
+
 // Most questions answered at the same time, across all users
 const MAX_CONCURRENT_REQUESTS = 5;
 
@@ -63,7 +67,7 @@ export const dailyBudget = new DailyBudget();
 export type LimitReason = "cooldown" | "busy" | "budget";
 
 export type LimitResult =
-  | { allowed: true; release: (answered: boolean) => void }
+  | { allowed: true; release: (answered: boolean, smallTalk?: boolean) => void }
   // `notify` is false if the user was already told recently
   | { allowed: false; reason: LimitReason; notify: boolean };
 
@@ -83,7 +87,8 @@ export class RequestLimiter {
   ) {}
 
   // Call `release` once the question has been handled. If it went unanswered
-  // or was ignored as unrelated, the user may ask again right away. Developers
+  // (`answered` is false), the user may ask again right away. After small
+  // talk they may do so sooner than after a question. Developers
   // answering on someone's behalf can skip that user's cooldown, but not the
   // global caps.
   tryAcquire(userId: string, options: { skipCooldown?: boolean } = {}): LimitResult {
@@ -114,13 +119,16 @@ export class RequestLimiter {
     let released = false;
     return {
       allowed: true,
-      release: (answered) => {
+      release: (answered, smallTalk = false) => {
         if (released) return;
         released = true;
         this.active--;
         // Leave a cooldown that a later question has started
-        if (!answered && !options.skipCooldown && this.cooldowns.get(userId) === cooldownEnd) {
+        if (options.skipCooldown || this.cooldowns.get(userId) !== cooldownEnd) return;
+        if (!answered) {
           this.cooldowns.delete(userId);
+        } else if (smallTalk) {
+          this.cooldowns.set(userId, Math.min(cooldownEnd, Date.now() + SMALL_TALK_COOLDOWN_MS));
         }
       },
     };

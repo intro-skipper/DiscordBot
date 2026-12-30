@@ -11,10 +11,10 @@ let requests: { model: string; system: { text: string }[]; messages: { role: str
 let failingManifests: Set<string>;
 let emptyManifests: Set<string>;
 
-const reply = (answer: string | null, related = true, stop_reason = "end_turn") => () => Response.json({
+const reply = (answer: string | null, stop_reason = "end_turn", smallTalk = false) => () => Response.json({
   model: "claude-haiku-5-5",
   stop_reason,
-  content: [{ type: "thinking", thinking: "", signature: "" }, ...(answer === null ? [] : [{ type: "text", text: JSON.stringify({ related, answer }) }])],
+  content: [{ type: "thinking", thinking: "", signature: "" }, ...(answer === null ? [] : [{ type: "text", text: JSON.stringify({ smallTalk, answer }) }])],
   usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 10_000, output_tokens: 200 },
 });
 
@@ -67,7 +67,7 @@ describe("askFAQ failures", () => {
     "an HTTP error": serverError,
     "an empty answer": reply(""),
     "an answer without text": reply(null),
-    "a cut-off answer": reply("partial", true, "max_tokens"),
+    "a cut-off answer": reply("partial", "max_tokens"),
   };
 
   for (const [name, failure] of Object.entries(failures)) {
@@ -97,32 +97,27 @@ test("history always starts with a user message", async () => {
   expect(requests.at(-1)?.messages.at(-1)?.content).toBe("question 8");
 });
 
-test("unrelated questions get no answer and stay out of the history", async () => {
-  respond = reply("ignored text", false);
-  expect(await claude.askFAQ("faq", "write me a poem", "unrelated")).toBeNull();
-  respond = reply("default answer");
-  await claude.askFAQ("faq", "real question", "unrelated");
-  expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["real question"]);
-});
-
 test("an answer that was not posted stays out of the history", async () => {
   await claude.askFAQ("faq", "not delivered", "undelivered");
   await claude.askFAQ("faq", "next", "undelivered");
   expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["next"]);
 });
 
-test("a safety refusal is treated like an unrelated question", async () => {
-  respond = () => Response.json({ stop_reason: "refusal", stop_details: null, content: [], usage: { input_tokens: 0, output_tokens: 0 } });
-  expect(await claude.askFAQ("faq", "question")).toBeNull();
+test("passes on whether a message was small talk", async () => {
+  expect((await claude.askFAQ("faq", "question"))?.smallTalk).toBe(false);
+  respond = reply("Hello!", "end_turn", true);
+  expect(await claude.askFAQ("faq", "hi")).toMatchObject({ answer: "Hello!", smallTalk: true });
 });
 
-test("unrelated replies count towards the daily budget", async () => {
+test("a safety refusal gets no answer, stays out of the history and is billed", async () => {
   const add = spyOn(dailyBudget, "add");
-  respond = reply("", false);
-  await claude.askFAQ("faq", "question");
-  expect(add).toHaveBeenCalledTimes(1);
-  expect(add.mock.calls[0]?.[0]).toBeCloseTo(0.000335, 9);
+  respond = reply(null, "refusal");
+  expect(await claude.askFAQ("faq", "declined", "refusal")).toBeNull();
+  expect(add.mock.calls).toEqual([[expect.closeTo(0.000335, 9)]]);
   add.mockRestore();
+  respond = reply("default answer");
+  await claude.askFAQ("faq", "real question", "refusal");
+  expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["real question"]);
 });
 
 test("an attempt that timed out counts towards the budget even if the retry succeeds", async () => {
@@ -263,6 +258,36 @@ describe("RequestLimiter", () => {
     if (first.allowed) { first.release(true); first.release(true); }
     expect(limiter.tryAcquire("b").allowed).toBe(true);
     expect(limiter.tryAcquire("c")).toEqual({ allowed: false, reason: "busy", notify: true });
+  });
+
+  test("small talk only blocks the user for 3 seconds after the reply", () => {
+    let now = originalNow();
+    Date.now = () => now;
+    try {
+      const limiter = new RequestLimiter(10_000, 10);
+      const ask = () => limiter.tryAcquire("a");
+      const first = ask();
+      now += 2_000; // The reply takes a while
+      if (first.allowed) first.release(true, true);
+      now += 2_999;
+      expect(ask().allowed).toBe(false);
+      now += 1;
+      const second = ask();
+      expect(second.allowed).toBe(true);
+
+      // A slow reply must not make the wait longer than after a question
+      now += 9_000;
+      if (second.allowed) second.release(true, true);
+      now += 1_000;
+      const third = ask();
+      expect(third.allowed).toBe(true);
+
+      if (third.allowed) third.release(true);
+      now += 9_999;
+      expect(ask().allowed).toBe(false);
+    } finally {
+      Date.now = originalNow;
+    }
   });
 
   test("lets a user retry at once after an unanswered question", () => {
