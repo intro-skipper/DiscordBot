@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { dailyBudget, MAX_QUESTION_COST_USD } from "./limits";
+import { dailyBudget, MAX_ATTEMPT_COST_USD, MAX_ATTEMPTS } from "./limits";
 import { getSupportedVersions, formatSupportedVersions, formatRecommendedVersion } from "./versions";
 
 const MODEL = "claude-haiku-5-5";
@@ -27,7 +27,20 @@ const ANSWER_SCHEMA = {
 };
 
 // Reads ANTHROPIC_API_KEY. The SDK retries network errors, rate limits and server errors.
-const client = new Anthropic({ timeout: COMPLETION_TIMEOUT_MS, maxRetries: 1 });
+const client = new Anthropic({
+  timeout: COMPLETION_TIMEOUT_MS,
+  maxRetries: MAX_ATTEMPTS - 1,
+  // Runs once per attempt, so it also sees the ones that the SDK retries
+  fetch: async (input, init) => {
+    try {
+      return await globalThis.fetch(input, init);
+    } catch (error) {
+      // An attempt that timed out may still be billed, so assume the most it can cost
+      if (init?.signal?.aborted) dailyBudget.add(MAX_ATTEMPT_COST_USD);
+      throw error;
+    }
+  },
+});
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -102,13 +115,7 @@ async function requestAnswer(
     // All conversations share the FAQ prompt, so cache it across requests
     system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
     messages: history,
-  }, { signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS) }).catch((error) => {
-    // A request that timed out may still be billed, so assume the most it can cost
-    if (error instanceof Anthropic.APIConnectionTimeoutError || error instanceof Anthropic.APIUserAbortError) {
-      dailyBudget.add(MAX_QUESTION_COST_USD);
-    }
-    throw error;
-  });
+  }, { signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS) });
 
   // Every reply is billed, whether or not it can be used
   dailyBudget.add(calculateCost(message.usage));

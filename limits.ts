@@ -10,9 +10,13 @@ const MAX_CONCURRENT_REQUESTS = 5;
 // Most to spend on Claude per day (UTC), across all users
 const DAILY_BUDGET_USD = 1;
 
-// More than one question can cost, including a retry. This much is set aside for
-// each question in progress, so together they can't exceed the daily budget.
-export const MAX_QUESTION_COST_USD = 0.015;
+// How often a question may be sent to Claude: once, plus one retry
+export const MAX_ATTEMPTS = 2;
+
+// More than one attempt can cost. Enough for all attempts is set aside for each
+// question in progress, so together they can't exceed the daily budget.
+export const MAX_ATTEMPT_COST_USD = 0.0075;
+export const MAX_QUESTION_COST_USD = MAX_ATTEMPTS * MAX_ATTEMPT_COST_USD;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -69,6 +73,8 @@ export class RequestLimiter {
   // User ID -> when the cooldown ends, and when they may be sent another notice
   private readonly cooldowns = new Map<string, number>();
   private readonly notices = new Map<string, number>();
+  // Kept apart, as these last until midnight and must not silence the other notices
+  private readonly budgetNotices = new Map<string, number>();
 
   constructor(
     private readonly cooldownMs = USER_COOLDOWN_MS,
@@ -82,7 +88,7 @@ export class RequestLimiter {
   // global caps.
   tryAcquire(userId: string, options: { skipCooldown?: boolean } = {}): LimitResult {
     const now = Date.now();
-    for (const map of [this.cooldowns, this.notices]) {
+    for (const map of [this.cooldowns, this.notices, this.budgetNotices]) {
       for (const [id, expiry] of map) {
         if (expiry <= now) map.delete(id);
       }
@@ -121,8 +127,9 @@ export class RequestLimiter {
   }
 
   private reject(userId: string, reason: LimitReason, noticeExpiry: number): LimitResult {
-    const notify = !this.notices.has(userId);
-    if (notify) this.notices.set(userId, noticeExpiry);
+    const notices = reason === "budget" ? this.budgetNotices : this.notices;
+    const notify = !notices.has(userId);
+    if (notify) notices.set(userId, noticeExpiry);
     return { allowed: false, reason, notify };
   }
 }

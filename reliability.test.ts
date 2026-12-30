@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { DailyBudget, dailyBudget, MAX_QUESTION_COST_USD, RequestLimiter } from "./limits";
+import { DailyBudget, dailyBudget, MAX_ATTEMPT_COST_USD, MAX_QUESTION_COST_USD, RequestLimiter } from "./limits";
 
 const originalApiKey = process.env.ANTHROPIC_API_KEY;
 const originalFetch = globalThis.fetch;
@@ -23,7 +23,10 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (url.includes("/v1/messages")) {
     const body = JSON.parse(String(init?.body));
     requests.push(body);
-    return respond();
+    const aborted = new Promise<never>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+    return Promise.race([respond(), aborted]);
   }
   const folder = url.match(/@master\/([^/]+)\//)?.[1] ?? "";
   if (failingManifests.has(folder)) return new Response("down", { status: 503 });
@@ -34,7 +37,6 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }]);
 }) as unknown as typeof fetch;
 
-// The Claude client keeps the fetch it finds when it is created, so import it after the mock
 const claude: typeof import("./claude") = await import("./claude?reliability" as string);
 const versions: typeof import("./versions") = await import("./versions?reliability" as string);
 
@@ -123,6 +125,25 @@ test("unrelated replies count towards the daily budget", async () => {
   add.mockRestore();
 });
 
+test("an attempt that timed out counts towards the budget even if the retry succeeds", async () => {
+  const add = spyOn(dailyBudget, "add");
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((handler: () => void, ms?: number) =>
+    originalSetTimeout(handler, ms === 45_000 ? 20 : ms)) as typeof setTimeout;
+  try {
+    respond = () => {
+      globalThis.setTimeout = originalSetTimeout;
+      respond = reply("second try");
+      return new Promise(() => {}); // Never answers
+    };
+    expect((await claude.askFAQ("faq", "question"))?.answer).toBe("second try");
+    expect(add.mock.calls.map(([cost]) => cost)).toEqual([MAX_ATTEMPT_COST_USD, expect.closeTo(0.000335, 9)]);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    add.mockRestore();
+  }
+});
+
 test("a long rate-limit wait is cut short", async () => {
   const add = spyOn(dailyBudget, "add");
   const originalTimeout = AbortSignal.timeout;
@@ -131,7 +152,7 @@ test("a long rate-limit wait is cut short", async () => {
     respond = () => new Response("slow down", { status: 429, headers: { "retry-after": "600" } });
     await expect(claude.askFAQ("faq", "question")).rejects.toThrow();
     expect(requests).toHaveLength(1);
-    expect(add).toHaveBeenCalledWith(MAX_QUESTION_COST_USD); // It may have been billed
+    expect(add).not.toHaveBeenCalled(); // Rejected requests are not billed
   } finally {
     AbortSignal.timeout = originalTimeout;
     add.mockRestore();
@@ -224,6 +245,15 @@ describe("RequestLimiter", () => {
     expect(limiter.tryAcquire("a")).toEqual({ allowed: false, reason: "cooldown", notify: false });
     expect(limiter.tryAcquire("b").allowed).toBe(true);
     expect(limiter.tryAcquire("a", { skipCooldown: true }).allowed).toBe(true);
+  });
+
+  test("a budget notice does not silence later cooldown notices", () => {
+    const limiter = new RequestLimiter(60_000, 10, new DailyBudget(1.5 * MAX_QUESTION_COST_USD));
+    const first = limiter.tryAcquire("a");
+    expect(limiter.tryAcquire("b")).toEqual({ allowed: false, reason: "budget", notify: true });
+    if (first.allowed) first.release(true);
+    expect(limiter.tryAcquire("b").allowed).toBe(true);
+    expect(limiter.tryAcquire("b")).toEqual({ allowed: false, reason: "cooldown", notify: true });
   });
 
   test("caps concurrent requests and frees a slot only once", () => {
