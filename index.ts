@@ -4,9 +4,7 @@ import {
   GatewayIntentBits,
   MessageFlags,
   Partials,
-  PermissionFlagsBits,
   inlineCode,
-  type AutocompleteInteraction,
   type ChatInputCommandInteraction,
   type Message,
   type MessageReaction,
@@ -22,7 +20,7 @@ const THUMBS_DOWN = "👎";
 // Unicode emoji for question mark and green checkmark
 const QUESTION_MARK = "❓";
 const GREEN_CHECKMARK = "✅";
-import { askFAQ, formatCost, type FAQResult, getAvailableModels, getCurrentModel, setCurrentModel, type ModelInfo } from "./kilo";
+import { askFAQ, formatCost, type FAQResult } from "./claude";
 import { MAX_QUESTION_LENGTH, RequestLimiter } from "./limits";
 import { getSupportedVersions, formatSupportedVersions } from "./versions";
 
@@ -42,12 +40,9 @@ const processingMessages = new Set<string>();
 const requestLimiter = new RequestLimiter();
 const LIMIT_MESSAGES = {
   cooldown: "⏳ Please wait a few seconds before asking another question.",
+  budget: "⏳ I've reached my daily usage limit. Please try again after midnight UTC.",
   busy: "⏳ I'm answering a lot of questions right now. Please try again in a moment.",
 };
-
-// Permissions needed to use /model (also set as the command's default in deploy-commands.ts)
-const MODEL_COMMAND_PERMISSIONS =
-  PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers;
 
 // Sends an error notice. The notice can fail too (e.g. the question was deleted or
 // the interaction expired), and there is nothing left to do then but log it.
@@ -81,7 +76,7 @@ function formatCostFooter(result: FAQResult): string {
   const cachedStr = result.tokens.cached > 0
     ? ` | cached: ${result.tokens.cached}`
     : "";
-  return `\n-# powered by Kilo Open Source Sponsorship Program <https://kilo.ai> | 🤖 ${result.model} | ${costStr} | tokens: ${result.tokens.total}${cachedStr}`;
+  return `\n-# 🤖 ${result.model} | ${costStr} | tokens: ${result.tokens.total}${cachedStr}`;
 }
 
 // Load FAQ content at startup
@@ -120,14 +115,6 @@ client.once(Events.ClientReady, (readyClient) => {
 
 // Handle slash commands
 client.on(Events.InteractionCreate, async (interaction) => {
-  // Handle autocomplete
-  if (interaction.isAutocomplete()) {
-    if (interaction.commandName === "model") {
-      await handleModelAutocomplete(interaction);
-    }
-    return;
-  }
-
   if (!interaction.isChatInputCommand()) return;
 
   const { commandName } = interaction;
@@ -138,8 +125,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await handleHelpCommand(interaction);
   } else if (commandName === "versions") {
     await handleVersionsCommand(interaction);
-  } else if (commandName === "model") {
-    await handleModelCommand(interaction);
+  } else {
+    // Discord can still show a removed command until the commands are deployed again
+    await interaction.reply({
+      content: "This command is no longer available.",
+      flags: MessageFlags.Ephemeral,
+    });
   }
 });
 
@@ -318,6 +309,10 @@ async function handleChannelQuestion(
       question.slice(0, MAX_QUESTION_LENGTH),
       conversationId
     );
+    if (!result) {
+      console.log(`Ignored unrelated message ${message.id}`);
+      return false;
+    }
     const footer = formatCostFooter(result);
     const truncationMarker = "...\n\n*(Response truncated)*";
     const answerBudget = 1900 - footer.length - truncationMarker.length;
@@ -330,6 +325,7 @@ async function handleChannelQuestion(
     let replyMessage: Message;
     replyMessage = await message.reply(response);
     answered = true;
+    result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)
@@ -342,6 +338,7 @@ async function handleChannelQuestion(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
+    // Ignored questions don't start a cooldown, so a real question can follow right away
     limit.release(answered);
     if (answered) {
       // Clean up after processing (allow re-processing after 30 seconds)
@@ -376,6 +373,15 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     // Use channel ID + user ID for conversation context
     const conversationId = `${interaction.channelId}-${interaction.user.id}`;
     const result = await askFAQ(faqContent, question, conversationId);
+    if (!result) {
+      // A slash command can't go unanswered, so tell only the user who asked
+      await interaction.deleteReply();
+      await interaction.followUp({
+        content: "I can only help with questions about Intro Skipper.",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
     const footer = formatCostFooter(result);
     const truncationMarker = "...\n\n*(Response truncated)*";
     const answerBudget = 1900 - footer.length - truncationMarker.length;
@@ -388,6 +394,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     let replyMessage: Message;
     replyMessage = await interaction.editReply(response);
     answered = true;
+    result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)
@@ -400,6 +407,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
+    // Ignored questions don't start a cooldown, so a real question can follow right away
     limit.release(answered);
   }
 }
@@ -437,7 +445,6 @@ I'm here to help answer your questions about the Intro Skipper plugin for Jellyf
 ## Commands
 - \`/ask <question>\` - Ask me anything about Intro Skipper
 - \`/versions\` - Show supported Jellyfin versions
-- \`/model\` - View or change the current LLM model
 - \`/help\` - Show this help message
 
 ## Examples
@@ -450,125 +457,6 @@ I'm here to help answer your questions about the Intro Skipper plugin for Jellyf
 - 🐛 Report issues: <https://github.com/intro-skipper/intro-skipper/issues>`;
 
   await interaction.editReply(helpMessage);
-}
-
-async function handleModelCommand(interaction: ChatInputCommandInteraction) {
-  // Discord normally enforces this, but only for the command as it was last deployed
-  if (!interaction.inGuild() || !interaction.memberPermissions.has(MODEL_COMMAND_PERMISSIONS)) {
-    await interaction.reply({
-      content: "❌ You don't have permission to use this command.",
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
-  }
-
-  const newModel = interaction.options.getString("set")?.trim();
-
-  await interaction.deferReply();
-
-  // If no model provided, show current model and available models
-  if (!newModel) {
-    try {
-      const currentModel = getCurrentModel();
-      const models = await getCachedModels();
-
-      // Show first 20 models to avoid message length issues
-      const displayModels = models.slice(0, 20);
-      const modelList = displayModels
-        .map((m) => {
-          const current = m.id === currentModel ? " ✅" : "";
-          return `- \`${m.id}\`${current}`;
-        })
-        .join("\n");
-
-      const moreInfo = models.length > 20
-        ? `\n\n*...and ${models.length - 20} more models available*`
-        : "";
-
-      const message = `# 🤖 LLM Model Configuration
-
-**Current model:** \`${currentModel}\`
-
-## Available Models
-${modelList}${moreInfo}
-
-Use \`/model set:<model_id>\` to change the model.`;
-
-      await interaction.editReply(message);
-    } catch (error) {
-      console.error("Error fetching models:", error);
-      await sendNotice(() => interaction.editReply(
-        `**Current model:** \`${getCurrentModel()}\`\n\n❌ Could not fetch available models from API.`
-      ));
-    }
-    return;
-  }
-
-  // Autocomplete only suggests values, so check what was actually entered
-  let models: ModelInfo[];
-  try {
-    models = await getCachedModels();
-  } catch (error) {
-    console.error("Error fetching models:", error);
-    await sendNotice(() => interaction.editReply(
-      "❌ Could not check that model against the available models, so nothing was changed. Please try again later."
-    ));
-    return;
-  }
-  if (!models.some((m) => m.id === newModel)) {
-    await interaction.editReply(
-      "❌ That model isn't available, so nothing was changed. Pick one of the suggestions shown while typing."
-    );
-    return;
-  }
-
-  // Set new model
-  const persisted = setCurrentModel(newModel);
-  const warning = persisted
-    ? ""
-    : "\n⚠️ The change could not be saved, so it will be lost when the bot restarts.";
-  await interaction.editReply(`✅ Model changed to: \`${newModel}\`${warning}`);
-}
-
-// Cache for models to avoid repeated API calls
-let cachedModels: ModelInfo[] | null = null;
-let modelsCacheTime = 0;
-const MODELS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
-
-async function getCachedModels(): Promise<ModelInfo[]> {
-  if (!cachedModels || Date.now() - modelsCacheTime > MODELS_CACHE_TTL) {
-    cachedModels = await getAvailableModels();
-    modelsCacheTime = Date.now();
-  }
-  return cachedModels;
-}
-
-async function handleModelAutocomplete(interaction: AutocompleteInteraction) {
-  const focusedOption = interaction.options.getFocused(true);
-  
-  if (focusedOption.name !== "set") {
-    await interaction.respond([]);
-    return;
-  }
-
-  try {
-    const models = await getCachedModels();
-
-    // Filter models based on user input
-    const query = focusedOption.value.toLowerCase();
-    const filtered = models
-      .filter((m) => m.id.toLowerCase().includes(query))
-      .slice(0, 25) // Discord limits to 25 choices
-      .map((m) => ({
-        name: m.name.length > 100 ? m.id : m.name, // Discord name limit
-        value: m.id,
-      }));
-
-    await interaction.respond(filtered);
-  } catch (error) {
-    console.error("Error in model autocomplete:", error);
-    await sendNotice(() => interaction.respond([]));
-  }
 }
 
 // Login

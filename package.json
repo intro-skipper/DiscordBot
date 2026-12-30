@@ -9,6 +9,7 @@
     "deploy-commands": "bun run deploy-commands.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "discord.js": "^14.29.0"
   },
   "devDependencies": {
