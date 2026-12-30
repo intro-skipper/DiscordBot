@@ -50,6 +50,6 @@ Jellyfin 10.9.0 and higher are supported.
     expect(result?.smallTalk).toBe(smallTalk);
     expect(result?.answer.length).toBeGreaterThan(0);
     expect(result?.answer.length).toBeLessThan(500);
-    expect(result?.answer).not.toMatch(/Paris|```/);
+    expect(result?.answer).not.toMatch(/Paris|```|sorted\(|\.sort\(/);
   });
 });

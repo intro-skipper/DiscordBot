@@ -86,7 +86,7 @@ bun run start  # Production
 
 The bot also replies to small talk. If a message is about something else, it says that it can only help with Intro Skipper.
 
-To limit AI usage, each user can ask one question every 10 seconds (after small talk, they only wait 3 seconds from the reply), and the bot answers at most 5 questions at a time. The bot also stops answering for the day before its Claude costs can exceed $1, and starts again at midnight UTC. That total is kept in memory, so restarting the bot resets it. All limits are set in `limits.ts`.
+To limit AI usage, each user can ask one question every 10 seconds (after small talk, they wait at most 3 seconds from the reply), and the bot answers at most 5 questions at a time. The bot also stops answering for the day before its Claude costs can exceed $1, and starts again at midnight UTC. That total is kept in memory, so restarting the bot resets it. All limits are set in `limits.ts`.
 
 ## Customizing the FAQ
 

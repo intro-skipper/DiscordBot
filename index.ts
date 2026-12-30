@@ -49,11 +49,14 @@ const LIMIT_MESSAGES = {
 
 // Sends an error notice. The notice can fail too (e.g. the question was deleted or
 // the interaction expired), and there is nothing left to do then but log it.
-async function sendNotice(send: () => Promise<unknown>): Promise<void> {
+// Returns whether the notice was delivered.
+async function sendNotice(send: () => Promise<unknown>): Promise<boolean> {
   try {
     await send();
+    return true;
   } catch (error) {
     console.error("Could not send notice:", error);
+    return false;
   }
 }
 
@@ -315,8 +318,7 @@ async function handleChannelQuestion(
       conversationId
     );
     if (!result) {
-      declined = true;
-      await sendNotice(() => message.reply(DECLINED_MESSAGE));
+      declined = await sendNotice(() => message.reply(DECLINED_MESSAGE));
       return false;
     }
     const footer = formatCostFooter(result);
