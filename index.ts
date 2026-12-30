@@ -30,6 +30,9 @@ const SUPPORT_CHANNEL_NAME = "🤖support-bot";
 // Channel name for developer-triggered questions via reaction
 const SUPPORT_REACTION_CHANNEL_NAME = "🛠️support";
 
+// Sent when Claude declines to answer for safety reasons
+const DECLINED_MESSAGE = "Sorry, I can't help with that. Feel free to ask me about Intro Skipper.";
+
 // Role name that should be ignored in conversations
 const DEVELOPER_ROLE_NAME = "Developer";
 
@@ -295,6 +298,8 @@ async function handleChannelQuestion(
   }
   processingMessages.add(message.id);
   let answered = false;
+  let smallTalk = false;
+  let declined = false;
 
   try {
     // Show typing indicator while processing
@@ -310,7 +315,8 @@ async function handleChannelQuestion(
       conversationId
     );
     if (!result) {
-      console.log(`Ignored unrelated message ${message.id}`);
+      declined = true;
+      await sendNotice(() => message.reply(DECLINED_MESSAGE));
       return false;
     }
     const footer = formatCostFooter(result);
@@ -325,6 +331,7 @@ async function handleChannelQuestion(
     let replyMessage: Message;
     replyMessage = await message.reply(response);
     answered = true;
+    smallTalk = result.smallTalk;
     result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
@@ -338,8 +345,9 @@ async function handleChannelQuestion(
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
-    // Ignored questions don't start a cooldown, so a real question can follow right away
-    limit.release(answered);
+    // Declined questions get a public reply too, so they must start the cooldown,
+    // or one user could make the bot flood the channel
+    limit.release(answered || declined, smallTalk);
     if (answered) {
       // Clean up after processing (allow re-processing after 30 seconds)
       setTimeout(() => processingMessages.delete(message.id), 30000);
@@ -365,6 +373,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     return;
   }
   let answered = false;
+  let smallTalk = false;
 
   try {
     // Defer reply since AI response may take a moment
@@ -377,7 +386,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
       // A slash command can't go unanswered, so tell only the user who asked
       await interaction.deleteReply();
       await interaction.followUp({
-        content: "I can only help with questions about Intro Skipper.",
+        content: DECLINED_MESSAGE,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -394,6 +403,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     let replyMessage: Message;
     replyMessage = await interaction.editReply(response);
     answered = true;
+    smallTalk = result.smallTalk;
     result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
@@ -407,8 +417,9 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
       "❌ Sorry, I encountered an error while processing your question. Please try again later."
     ));
   } finally {
-    // Ignored questions don't start a cooldown, so a real question can follow right away
-    limit.release(answered);
+    // Only the user sees that a question was declined, so it doesn't start a cooldown
+    // and a real question can follow right away
+    limit.release(answered, smallTalk);
   }
 }
 
