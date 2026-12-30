@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { DailyBudget, dailyBudget, RequestLimiter } from "./limits";
+import { DailyBudget, dailyBudget, MAX_QUESTION_COST_USD, RequestLimiter } from "./limits";
 
 const originalApiKey = process.env.ANTHROPIC_API_KEY;
 const originalFetch = globalThis.fetch;
@@ -37,6 +37,11 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
 // The Claude client keeps the fetch it finds when it is created, so import it after the mock
 const claude: typeof import("./claude") = await import("./claude?reliability" as string);
 const versions: typeof import("./versions") = await import("./versions?reliability" as string);
+
+// Ask a question and post the answer, as the bot does
+async function askAndPost(question: string, conversationId: string): Promise<void> {
+  (await claude.askFAQ("faq", question, conversationId))?.remember();
+}
 
 beforeEach(() => {
   respond = reply("default answer");
@@ -82,7 +87,7 @@ describe("askFAQ failures", () => {
 });
 
 test("history always starts with a user message", async () => {
-  for (let i = 1; i <= 8; i++) await claude.askFAQ("faq", `question ${i}`, "conversation");
+  for (let i = 1; i <= 8; i++) await askAndPost(`question ${i}`, "conversation");
   for (const { messages } of requests) {
     expect(messages[0]?.role).toBe("user");
     expect(messages.length).toBeLessThanOrEqual(10);
@@ -96,6 +101,12 @@ test("unrelated questions get no answer and stay out of the history", async () =
   respond = reply("default answer");
   await claude.askFAQ("faq", "real question", "unrelated");
   expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["real question"]);
+});
+
+test("an answer that was not posted stays out of the history", async () => {
+  await claude.askFAQ("faq", "not delivered", "undelivered");
+  await claude.askFAQ("faq", "next", "undelivered");
+  expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual(["next"]);
 });
 
 test("a safety refusal is treated like an unrelated question", async () => {
@@ -113,14 +124,17 @@ test("unrelated replies count towards the daily budget", async () => {
 });
 
 test("a long rate-limit wait is cut short", async () => {
+  const add = spyOn(dailyBudget, "add");
   const originalTimeout = AbortSignal.timeout;
   AbortSignal.timeout = (ms) => originalTimeout.call(AbortSignal, ms === 90_000 ? 50 : ms);
   try {
     respond = () => new Response("slow down", { status: 429, headers: { "retry-after": "600" } });
     await expect(claude.askFAQ("faq", "question")).rejects.toThrow();
     expect(requests).toHaveLength(1);
+    expect(add).toHaveBeenCalledWith(MAX_QUESTION_COST_USD); // It may have been billed
   } finally {
     AbortSignal.timeout = originalTimeout;
+    add.mockRestore();
   }
 });
 
@@ -129,18 +143,18 @@ test("a question cut inside an emoji is sent as valid text", async () => {
   expect(requests[0]?.messages[0]?.content).toBe("why? \ufffd");
 });
 
-test("overlapping questions both stay in the history", async () => {
+test("overlapping questions stay in the history in the order they were asked", async () => {
   let finishFirst = (_: Response) => {};
   respond = () => new Promise((resolve) => { finishFirst = resolve; });
-  const first = claude.askFAQ("faq", "first", "overlap");
+  const first = askAndPost("first", "overlap");
   while (requests.length === 0) await Bun.sleep(1);
   respond = reply("default answer");
-  await claude.askFAQ("faq", "second", "overlap");
+  await askAndPost("second", "overlap");
   finishFirst(reply("first answer")());
   await first;
-  await claude.askFAQ("faq", "third", "overlap");
+  await askAndPost("third", "overlap");
   expect(requests.at(-1)?.messages.map((m) => m.content)).toEqual([
-    "second", "default answer", "first", "first answer", "third",
+    "first", "first answer", "second", "default answer", "third",
   ]);
 });
 
@@ -185,9 +199,13 @@ describe("RequestLimiter", () => {
       Date.now = () => day + 60_000;
       const budget = new DailyBudget(1);
       const limiter = new RequestLimiter(0, 10, budget);
-      budget.add(0.99);
-      expect(limiter.tryAcquire("a").allowed).toBe(true);
-      budget.add(0.01);
+      budget.add(1 - 1.5 * MAX_QUESTION_COST_USD);
+      const first = limiter.tryAcquire("a");
+      expect(first.allowed).toBe(true);
+      // Only half a question's worth is left while the first is in progress
+      expect(limiter.tryAcquire("c")).toEqual({ allowed: false, reason: "budget", notify: true });
+      if (first.allowed) first.release(true);
+      budget.add(MAX_QUESTION_COST_USD);
       expect(limiter.tryAcquire("a", { skipCooldown: true })).toEqual({ allowed: false, reason: "budget", notify: true });
       Date.now = () => day + 23 * 60 * 60 * 1000;
       expect(limiter.tryAcquire("a")).toEqual({ allowed: false, reason: "budget", notify: false });

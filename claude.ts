@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { dailyBudget } from "./limits";
+import { dailyBudget, MAX_QUESTION_COST_USD } from "./limits";
 import { getSupportedVersions, formatSupportedVersions, formatRecommendedVersion } from "./versions";
 
 const MODEL = "claude-haiku-5-5";
@@ -44,19 +44,29 @@ export interface FAQResult {
     total: number;
     cached: number;
   };
+  // Adds this turn to the conversation. Call it once the answer has been posted.
+  remember: () => void;
 }
 
-// Conversation history storage (channelId/uniqueId -> messages)
-const conversationHistory = new Map<string, ChatMessage[]>();
-const HISTORY_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_HISTORY_MESSAGES = 10;
+interface Turn {
+  askedAt: number; // Counts up with every question
+  question: string;
+  answer: string;
+}
 
-// Keep only recent messages. Some models require the first message to come from
-// the user, so drop a reply whose question was cut off.
-export function trimHistory(history: ChatMessage[]): ChatMessage[] {
-  const recent = history.slice(-MAX_HISTORY_MESSAGES);
-  const firstUser = recent.findIndex((message) => message.role === "user");
-  return firstUser === -1 ? [] : recent.slice(firstUser);
+// Conversation history storage (channelId/uniqueId -> turns, in the order they were asked)
+const conversationHistory = new Map<string, Turn[]>();
+const HISTORY_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_HISTORY_TURNS = 4;
+let questionCounter = 0;
+
+function rememberTurn(conversationId: string, turn: Turn): void {
+  // Questions can overlap, so an earlier one may be answered later
+  const turns = [...(conversationHistory.get(conversationId) ?? []), turn]
+    .sort((a, b) => a.askedAt - b.askedAt)
+    .slice(-MAX_HISTORY_TURNS);
+  conversationHistory.set(conversationId, turns);
+  conversationTimestamps.set(conversationId, Date.now());
 }
 
 // Track when conversations were last active
@@ -92,7 +102,13 @@ async function requestAnswer(
     // All conversations share the FAQ prompt, so cache it across requests
     system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
     messages: history,
-  }, { signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS) });
+  }, { signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS) }).catch((error) => {
+    // A request that timed out may still be billed, so assume the most it can cost
+    if (error instanceof Anthropic.APIConnectionTimeoutError || error instanceof Anthropic.APIUserAbortError) {
+      dailyBudget.add(MAX_QUESTION_COST_USD);
+    }
+    throw error;
+  });
 
   // Every reply is billed, whether or not it can be used
   dailyBudget.add(calculateCost(message.usage));
@@ -181,20 +197,17 @@ ${versionInfo}
 FAQ CONTENT:
 ${faqContent}`;
 
-  // Get or create conversation history (clone to avoid mutating the stored reference)
-  let history: ChatMessage[] = [];
-  if (conversationId) {
-    history = [...(conversationHistory.get(conversationId) ?? [])];
-    conversationTimestamps.set(conversationId, Date.now());
-  }
+  const askedAt = questionCounter++;
+  const turns = (conversationId && conversationHistory.get(conversationId)) || [];
+  const messages: ChatMessage[] = [
+    ...turns.flatMap((turn): ChatMessage[] => [
+      { role: "user", content: turn.question },
+      { role: "assistant", content: turn.answer },
+    ]),
+    { role: "user", content: userQuestion },
+  ];
 
-  // Add current question
-  history.push({ role: "user", content: userQuestion });
-
-  // Keep only recent messages to avoid token limits
-  const recentHistory = trimHistory(history);
-
-  const { answer, message } = await requestAnswer(systemPrompt, recentHistory);
+  const { answer, message } = await requestAnswer(systemPrompt, messages);
 
   // Leave unrelated questions out of the history, so they can't affect later answers
   if (answer === null) return null;
@@ -203,7 +216,7 @@ ${faqContent}`;
   const { usage } = message;
   const cached = usage.cache_read_input_tokens ?? 0;
   const prompt = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + cached;
-  const result: FAQResult = {
+  return {
     answer,
     model: message.model,
     cost: calculateCost(usage),
@@ -213,21 +226,10 @@ ${faqContent}`;
       total: prompt + usage.output_tokens,
       cached,
     },
+    remember: () => {
+      if (conversationId) rememberTurn(conversationId, { askedAt, question: userQuestion, answer });
+    },
   };
-
-  // Save assistant response to history
-  if (conversationId) {
-    // Add to the current history, as another question may have finished meanwhile
-    const current = conversationHistory.get(conversationId) ?? [];
-    conversationHistory.set(conversationId, trimHistory([
-      ...current,
-      { role: "user", content: userQuestion },
-      { role: "assistant", content: answer },
-    ]));
-    conversationTimestamps.set(conversationId, Date.now());
-  }
-
-  return result;
 }
 
 export { formatCost };

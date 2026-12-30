@@ -125,6 +125,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await handleHelpCommand(interaction);
   } else if (commandName === "versions") {
     await handleVersionsCommand(interaction);
+  } else {
+    // Discord can still show a removed command until the commands are deployed again
+    await interaction.reply({
+      content: "This command is no longer available.",
+      flags: MessageFlags.Ephemeral,
+    });
   }
 });
 
@@ -319,6 +325,7 @@ async function handleChannelQuestion(
     let replyMessage: Message;
     replyMessage = await message.reply(response);
     answered = true;
+    result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)
@@ -387,6 +394,7 @@ async function handleAskCommand(interaction: ChatInputCommandInteraction) {
     let replyMessage: Message;
     replyMessage = await interaction.editReply(response);
     answered = true;
+    result.remember();
 
     // Add thumbs up and thumbs down reactions for rating. Reactions are
     // non-critical: a failure here (e.g. missing "Add Reactions" permission)

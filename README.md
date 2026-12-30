@@ -86,7 +86,7 @@ bun run start  # Production
 
 Messages unrelated to Intro Skipper are ignored in the support channel. For `/ask`, only the user who asked sees a short notice.
 
-To limit AI usage, each user can ask one question every 10 seconds, and the bot answers at most 5 questions at a time. Ignored messages don't start the 10-second wait. The bot also stops answering for the day once it has spent $1 on Claude, and starts again at midnight UTC. That total is kept in memory, so restarting the bot resets it. All limits are set in `limits.ts`.
+To limit AI usage, each user can ask one question every 10 seconds, and the bot answers at most 5 questions at a time. Ignored messages don't start the 10-second wait. The bot also stops answering for the day before its Claude costs can exceed $1, and starts again at midnight UTC. That total is kept in memory, so restarting the bot resets it. All limits are set in `limits.ts`.
 
 ## Customizing the FAQ
 
